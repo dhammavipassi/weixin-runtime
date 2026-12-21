@@ -41,6 +41,7 @@ async fn main() -> Result<()> {
             wx,
             pelorus,
             skill_file: cfg.skill_file.clone(),
+            files_dir: cfg.files_dir.clone(),
             subfolder: cfg.subfolder.clone(),
             token: cfg.token.clone(),
         },
@@ -343,7 +344,11 @@ mod tests {
         addr
     }
 
-    async fn spawn_test_gateway(token: &str, upstream_addr: SocketAddr) -> SocketAddr {
+    async fn spawn_test_gateway(
+        token: &str,
+        upstream_addr: SocketAddr,
+        files_dir: std::path::PathBuf,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cfg = GatewayConfig {
@@ -355,6 +360,7 @@ mod tests {
             subfolder: String::new(),
             wx_bin: "/bin/echo".into(),
             skill_file: std::path::PathBuf::from("/nonexistent/SKILL.md"),
+            files_dir,
             tls_cert: None,
             tls_key: None,
         };
@@ -365,6 +371,7 @@ mod tests {
                 wx,
                 pelorus,
                 skill_file: cfg.skill_file.clone(),
+                files_dir: cfg.files_dir.clone(),
                 subfolder: cfg.subfolder.clone(),
                 token: cfg.token.clone(),
             },
@@ -380,7 +387,10 @@ mod tests {
     async fn end_to_end_auth_skill_mcp_and_proxy() {
         let token = "test-secret-token-987654";
         let upstream = spawn_mock_upstream().await;
-        let gw = spawn_test_gateway(token, upstream).await;
+        let tmp_files_dir =
+            std::env::temp_dir().join(format!("weixin-gw-test-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_files_dir).unwrap();
+        let gw = spawn_test_gateway(token, upstream, tmp_files_dir.clone()).await;
         let client = reqwest::Client::new();
         let base = format!("http://{gw}");
 
@@ -481,11 +491,158 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
+        assert!(names.contains(&"get_skill"));
+        assert!(names.contains(&"upload_files"));
+        assert!(names.contains(&"list_files"));
+        assert!(names.contains(&"download_file"));
         assert!(names.contains(&"wx_history"));
         assert!(names.contains(&"wx_sessions"));
         assert!(names.contains(&"wx_init"));
         assert!(names.contains(&"ui_desktop"));
         assert!(names.contains(&"ui_tool"));
+
+        // tools/call get_skill returns SKILL.md without leaking token
+        let skill_tool = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "get_skill", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(skill_tool.status(), 200);
+        let skill_tool_json: Value = skill_tool.json().await.unwrap();
+        assert_eq!(skill_tool_json["result"]["isError"], false);
+        let skill_tool_text = skill_tool_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(skill_tool_text.contains("upload_files"));
+        assert!(skill_tool_text.contains("download_file"));
+        assert!(!skill_tool_text.contains(token));
+
+        // tools/call upload_files (text + base64 binary in subdir)
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-bytes";
+        let upload_resp = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_files",
+                    "arguments": {
+                        "files": [
+                            { "filename": "hello.txt", "content_text": "你好世界" },
+                            { "filename": "sub/pic.png", "content_base64": BASE64.encode(png_bytes) }
+                        ]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), 200);
+        let upload_json: Value = upload_resp.json().await.unwrap();
+        assert_eq!(upload_json["result"]["isError"], false);
+        assert_eq!(
+            std::fs::read_to_string(tmp_files_dir.join("hello.txt")).unwrap(),
+            "你好世界"
+        );
+        assert_eq!(
+            std::fs::read(tmp_files_dir.join("sub/pic.png")).unwrap(),
+            png_bytes
+        );
+
+        // upload_files rejects path traversal
+        let bad_upload = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_files",
+                    "arguments": {
+                        "files": [{ "filename": "../escape.txt", "content_text": "nope" }]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let bad_upload_json: Value = bad_upload.json().await.unwrap();
+        assert_eq!(bad_upload_json["result"]["isError"], true);
+
+        // tools/call list_files finds both uploaded files
+        let list_resp = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "list_files", "arguments": { "source": "files" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        let list_json: Value = list_resp.json().await.unwrap();
+        assert_eq!(list_json["result"]["isError"], false);
+        let list_body: Value =
+            serde_json::from_str(list_json["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list_body["total"], 2);
+
+        // tools/call download_file (auto text + auto image + base64)
+        let dl_txt = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "download_file", "arguments": { "filename": "hello.txt" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dl_txt["result"]["isError"], false);
+        let dl_txt_body: Value =
+            serde_json::from_str(dl_txt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dl_txt_body["encoding"], "text");
+        assert_eq!(dl_txt_body["content_text"], "你好世界");
+
+        let dl_img = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": { "name": "download_file", "arguments": { "filename": "sub/pic.png" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(dl_img["result"]["isError"], false);
+        assert_eq!(dl_img["result"]["content"][1]["type"], "image");
+        assert_eq!(dl_img["result"]["content"][1]["mimeType"], "image/png");
+        assert_eq!(
+            dl_img["result"]["content"][1]["data"].as_str().unwrap(),
+            BASE64.encode(png_bytes)
+        );
 
         // tools/call ui_desktop hits internal Pelorus
         let mcp_call = client
@@ -507,5 +664,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\"app_id\": \"wechat\""));
+
+        let _ = std::fs::remove_dir_all(&tmp_files_dir);
     }
 }

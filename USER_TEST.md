@@ -28,7 +28,7 @@ export TOKEN="$(cat "$HOME/.config/weixin-runtime/token")"
 | --- | --- | --- | --- |
 | T1 | `/skill` 公开获取与防泄漏 | `GET /skill`（HTTP & HTTPS） | 无需鉴权 200，返回最新 SKILL.md，正文不含 `$TOKEN` |
 | T2 | 鉴权隔离 | `GET /`、`POST /mcp` | `/` 仅接受 Basic Auth（任意用户名 + 密码=TOKEN）；`/mcp` 仅接受 Bearer Token（拒绝无鉴权与 Basic） |
-| T3 | MCP 协议握手与资源读取 | `initialize`、`notifications/initialized`、`ping`、`tools/list`、`resources/read(weixin://skill)` | 返回 26 个工具（20 个 `wx_*` + 6 个 `ui_*`），resource 不含 `$TOKEN` |
+| T3 | MCP 协议握手、自解释与资源读取 | `initialize`、`notifications/initialized`、`ping`、`tools/list`、`get_skill`、`resources/read(weixin://skill)` | 返回 30 个工具（`get_skill` + `upload_files`/`list_files`/`download_file` + 20 `wx_*` + 6 `ui_*`），`get_skill` 与 resource 不含 `$TOKEN` |
 | T4 | `wx` 健康检查与密钥覆盖 | `wx_doctor`、`wx_key_list`（必要时 `wx_init`） | 识别运行中微信 PID，`critical_missing == 0`，SQLCipher 在线打开 `session.db OK` |
 | T5 | 搜索联系人「安娜」+ 读历史 | `wx_contacts(query="安娜")`、`wx_history(chat=<username>)` | 返回 `display` + `username`，`wx_history` 返回最新聊天记录与 `meta.status="ok"` |
 | T6 | 获取全部未读消息 | `wx_unread(limit=100)`、`wx_unread(limit=100, filter=["private","group"])`、`wx_history` | 全部未读可按 `chat_type` 分流；过滤后精准聚焦真人/群聊未读并可拉取正文 |
@@ -37,7 +37,7 @@ export TOKEN="$(cat "$HOME/.config/weixin-runtime/token")"
 | T9 | 公众号文章、收藏、跨会话时间线 | `wx_biz_articles(unread=True)`、`wx_favorites`、`wx_timeline`、`wx_new_messages` | 全部 `isError=false`，结构化字段完整 |
 | T10 | 图片附件列表与 Linux V2 说明 | `wx_attachments(chat="安娜")`、`wx_extract_attachment` | `wx_attachments` 正常列出图片附件；V2 `.dat` 在 Linux 下返回清晰提示（需用 `ui_tool(screenshot)` 查看） |
 | T11 | 向「文件传输助手」发消息 + DB 回读闭环 | `ui_desktop`、`ui_window_tree`、`ui_tool(click/type/key)`、`wx_history`、`wx_search` | 使用 HiDPI scale 补偿坐标点击会话与输入框，发送后 UI 与 `wx_history` / `wx_search` 双重验证通过 |
-| T12 | 文件互传目录验证 | `$HOME/.config/weixin-runtime/files` <-> `/config/files` <-> `/config/Desktop/files` | 宿主机与容器双向读写即时可见 |
+| T12 | 文件互传目录与 MCP 上传/下载 | `upload_files`、`list_files`、`download_file`、`$HOME/.config/weixin-runtime/files` | MCP 可上传文本/二进制文件到 `/config/files`（拒绝 `..` 越权），`list_files`/`download_file` 可列举并下载共享目录及 `wechat_received` 文件，宿主机实时可见 |
 
 ---
 
@@ -120,10 +120,12 @@ assert st == 200 and init_r["result"]["serverInfo"]["name"] == "weixin-runtime"
 assert mcp("notifications/initialized", {}, None)[0] == 202
 assert mcp("ping", {}, 2, base=HTTPS)[0] == 200
 _, tools_r = mcp("tools/list", {}, 3)
-assert len(tools_r["result"]["tools"]) == 26
-_, res_r = mcp("resources/read", {"uri": "weixin://skill"}, 4)
+assert len(tools_r["result"]["tools"]) == 30
+err, sk_txt = call_tool("get_skill", {}, 4)
+assert not err and TOKEN not in sk_txt and "upload_files" in sk_txt and "download_file" in sk_txt
+_, res_r = mcp("resources/read", {"uri": "weixin://skill"}, 5)
 assert TOKEN not in res_r["result"]["contents"][0]["text"]
-print("[PASS] T3 MCP lifecycle, 26 tools, resources/read")
+print("[PASS] T3 MCP lifecycle, 30 tools, get_skill, resources/read")
 
 # T4: wx_doctor + wx_key_list
 err, txt = call_tool("wx_doctor", {}, 10)

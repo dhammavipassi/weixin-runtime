@@ -39,6 +39,8 @@ description: 通过统一 WeChat Runtime 的 MCP 接口（/mcp）查询微信本
 
 | 场景 | 推荐工具 | 说明 |
 | --- | --- | --- |
+| 自解释 / 获取最新使用说明 | `get_skill` | 直接通过 MCP 返回完整 `SKILL.md`（与 `/skill` 一致，不含凭据） |
+| 传文件给微信发送 / 下载微信收到的文件 | `upload_files` / `list_files` / `download_file` | `upload_files` 上传到 `/config/files`（桌面快捷路径 `/config/Desktop/files`）供微信「发送文件」；`list_files` + `download_file` 支持从 `/config/files` 或微信自动接收目录 `xwechat_files/<wxid>/msg/file` 下载文件 |
 | 查历史消息、全库搜索、未读、增量新消息、联系人、群成员、统计、导出 | `wx_*` | 直接在线读取本地加密 SQLCipher 数据库，速度快、数据全、支持大范围时间筛选与全文检索，不依赖界面滚动 |
 | 查朋友圈、公众号文章、收藏、列出图片附件 | `wx_*` | 本地库直出结构化数据；若目标联系人朋友圈未缓存到 `sns.db`，先用 `ui_*` 打开朋友圈刷新后再查 `wx_sns_feed` |
 | 确认微信登录状态、打开会话、发送消息、查看 V2 加密图片或刷新朋友圈 | `ui_*` | 通过容器内置 Selkies Pelorus 辅助功能树与桌面工具操作真实微信窗口 |
@@ -74,10 +76,23 @@ description: 通过统一 WeChat Runtime 的 MCP 接口（/mcp）查询微信本
 5. **群聊与公众号**
    - 群成员：`wx_members(chat=<group_name_or_chatroom_id>)`，展示优先用 `display`（优先群昵称），同名区分看 `username`。
    - 公众号未读推送：`wx_biz_articles(unread=True, limit=20)`，返回含 `account`、`title`、`url`、`digest`、`time`。
+6. **收发文件（MCP 上传与下载）**
+   - **准备发文件给微信好友**：先调 `upload_files` 将文件上传到容器 `/config/files`（支持 `content_base64` 或 `content_text`，可一次上传多个文件）；随后通过 `ui_*` 在目标聊天点击「发送文件」按钮，在文件选择器中打开 `/config/files`（或 `/config/Desktop/files`）选中并发送。
+   - **下载微信收到的文件或共享目录文件**：
+     - 查微信自动接收的文件：调 `list_files(source="wechat_received", query="关键词")` 列出 `xwechat_files/<wxid>/msg/file` 下按修改时间倒序排列的文件，再用 `download_file(source="wechat_received", filename="2026-12/xxx.pdf")` 下载。
+     - 查共享目录文件：调 `list_files(source="files")` + `download_file(source="files", filename="...")`。
+     - `encoding="auto"` 下：图片会直接以原生 MCP `image` 内容返回，文本返回 `content_text`，二进制文件返回 `content_base64`（也可显式指定 `encoding="base64"` 或 `"text"`）。
 
 ---
 
 ## 工具速查
+
+### 零、自解释与文件互传（`get_skill` / `upload_files` / `list_files` / `download_file`）
+
+- `get_skill`：`{}` — 返回完整 `SKILL.md` 使用说明（不含任何 `TOKEN`），MCP 客户端连接后可直接调用自发现。
+- `upload_files`：`{ "files": [{ "filename": string, "content_base64"?: string, "content_text"?: string, "overwrite"?: boolean }] }` — 上传一个或多个文件到容器 `/config/files`（拒绝绝对路径与 `..` 越权，单文件上限 64 MiB），返回容器路径与 `/config/Desktop/files/...` 路径。
+- `list_files`：`{ "source"?: "files"|"wechat_received", "subdir"?: string, "query"?: string, "recursive"?: boolean, "limit"?: number }` — 列出共享互传目录（`files`）或微信已接收文件目录（`wechat_received`）中的文件，按最新修改时间倒序。
+- `download_file`：`{ "filename": string, "source"?: "files"|"wechat_received", "encoding"?: "auto"|"base64"|"text" }` — 下载指定文件（单文件上限 32 MiB；严格限制在目标根目录内，拒绝越权与符号链接）。
 
 ### 一、历史记录与本地数据（`wx_*`）
 

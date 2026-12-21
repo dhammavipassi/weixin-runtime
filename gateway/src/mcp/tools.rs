@@ -1,12 +1,124 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use hyper::HeaderMap;
 use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
 
-use super::pelorus_client::PelorusClient;
-use super::wx_runner::WxRunner;
+use super::McpState;
+use crate::skill;
+
+const MAX_UPLOAD_FILE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per file
 
 /// Return the MCP `tools/list` definitions for all wx (history/DB) + ui (Pelorus) tools.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
+        // ── Self-documentation & file transfer tools ───────────────────────────
+        tool(
+            "get_skill",
+            "Return the complete WeChat Runtime usage guide (SKILL.md) explaining all wx_*, ui_*, and upload_files tools, HiDPI coordinate handling, unread filters, Moments syncing, and safe messaging workflows (never contains credentials).",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "upload_files",
+            "Upload one or more files into the container's shared files directory (/config/files, also accessible at /config/Desktop/files and in the browser Files panel) so they can be sent via WeChat.",
+            json!({
+                "type": "object",
+                "required": ["files"],
+                "properties": {
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Files to write into the container's shared files directory.",
+                        "items": {
+                            "type": "object",
+                            "required": ["filename"],
+                            "properties": {
+                                "filename": {
+                                    "type": "string",
+                                    "description": "Relative filename or safe subpath inside the files directory (e.g. 'report.pdf' or 'exports/photo.png'). Absolute paths and '..' are rejected."
+                                },
+                                "content_base64": {
+                                    "type": "string",
+                                    "description": "Base64-encoded binary content (recommended for images, PDFs, Office docs, archives, etc.). Mutually exclusive with content_text."
+                                },
+                                "content_text": {
+                                    "type": "string",
+                                    "description": "UTF-8 plain text content (convenience alternative to content_base64 for text/markdown/json/code files). Mutually exclusive with content_base64."
+                                },
+                                "overwrite": {
+                                    "type": "boolean",
+                                    "description": "Whether to overwrite an existing file with the same name (default true)."
+                                }
+                            },
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "list_files",
+            "List files available for download from either the container's shared files directory (source='files', i.e. /config/files) or WeChat's received files directory (source='wechat_received', i.e. xwechat_files/<wxid>/msg/file). Sorted newest-modified first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "enum": ["files", "wechat_received"],
+                        "description": "Directory to list: 'files' (/config/files, default) or 'wechat_received' (WeChat auto-downloaded received files under msg/file)."
+                    },
+                    "subdir": {
+                        "type": "string",
+                        "description": "Optional relative subdirectory inside the source root (e.g. '2026-12')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter on relative file path."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Recurse into subdirectories (default true)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of files to return (default 100)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "download_file",
+            "Download a file from the container's shared files directory (source='files') or WeChat's received files directory (source='wechat_received'). Images return native MCP image content in auto mode; text returns UTF-8 text; binary returns base64.",
+            json!({
+                "type": "object",
+                "required": ["filename"],
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative file path returned by list_files (e.g. 'report.pdf' or '2026-12/invoice.pdf'). Path traversal and symlinks outside the root are rejected."
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["files", "wechat_received"],
+                        "description": "Directory root: 'files' (/config/files, default) or 'wechat_received' (WeChat received files under msg/file)."
+                    },
+                    "encoding": {
+                        "type": "string",
+                        "enum": ["auto", "base64", "text"],
+                        "description": "Response encoding: 'auto' (images as MCP image, UTF-8 text as text, binary as base64), 'base64' (always base64), or 'text' (UTF-8 text)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
         // ── wx_* : Local WeChat SQLCipher DB & History tools ───────────────────
         tool(
             "wx_doctor",
@@ -391,10 +503,11 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
 pub async fn dispatch_tool(
     name: &str,
     args: &Value,
-    wx: &WxRunner,
-    pelorus: &PelorusClient,
+    headers: &HeaderMap,
+    is_tls: bool,
+    state: &McpState,
 ) -> Value {
-    match dispatch_tool_inner(name, args, wx, pelorus).await {
+    match dispatch_tool_inner(name, args, headers, is_tls, state).await {
         Ok(content) => json!({
             "content": content,
             "isError": false
@@ -412,10 +525,35 @@ pub async fn dispatch_tool(
 async fn dispatch_tool_inner(
     name: &str,
     args: &Value,
-    wx: &WxRunner,
-    pelorus: &PelorusClient,
+    headers: &HeaderMap,
+    is_tls: bool,
+    state: &McpState,
 ) -> Result<Vec<Value>> {
+    let wx = &state.wx;
+    let pelorus = &state.pelorus;
     match name {
+        "get_skill" => {
+            let text = skill::render_skill(
+                &state.skill_file,
+                headers,
+                is_tls,
+                &state.subfolder,
+                &state.token,
+            );
+            Ok(vec![json!({
+                "type": "text",
+                "text": text
+            })])
+        }
+        "upload_files" => {
+            let result = handle_upload_files(args, &state.files_dir).await?;
+            Ok(text_json(&result))
+        }
+        "list_files" => {
+            let result = handle_list_files(args, &state.files_dir).await?;
+            Ok(text_json(&result))
+        }
+        "download_file" => handle_download_file(args, &state.files_dir).await,
         "wx_doctor" => {
             let v = wx.run_json(&vec_str(&["doctor", "--json"])).await?;
             Ok(text_json(&v))
@@ -782,5 +920,484 @@ fn push_opt_u64(cmd: &mut Vec<String>, flag: &str, val: Option<u64>) {
     if let Some(v) = val {
         cmd.push(flag.to_string());
         cmd.push(v.to_string());
+    }
+}
+
+// ── File transfer helpers (upload_files / list_files / download_file) ────────
+
+const MAX_DOWNLOAD_FILE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB per MCP download
+
+fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("filename must not be empty");
+    }
+    if trimmed.contains('\0') {
+        bail!("filename must not contain NUL bytes");
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        bail!("filename must be a relative path (got {raw:?})");
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("invalid path component in filename {raw:?}");
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("filename resolves to empty path: {raw:?}");
+    }
+    Ok(clean)
+}
+
+fn decode_upload_base64(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    // Strip optional data URI prefix like "data:image/png;base64,..."
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        match rest.find(";base64,") {
+            Some(idx) => &rest[idx + ";base64,".len()..],
+            None => trimmed,
+        }
+    } else {
+        trimmed
+    };
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    BASE64
+        .decode(compact.as_bytes())
+        .context("Invalid base64 in content_base64")
+}
+
+async fn handle_upload_files(args: &Value, files_dir: &Path) -> Result<Value> {
+    let Some(items) = args.get("files").and_then(|v| v.as_array()) else {
+        bail!("Missing required array parameter `files`");
+    };
+    if items.is_empty() {
+        bail!("`files` array must contain at least one file");
+    }
+
+    tokio::fs::create_dir_all(files_dir)
+        .await
+        .with_context(|| format!("Failed to create files directory {}", files_dir.display()))?;
+    let canonical_root = tokio::fs::canonicalize(files_dir)
+        .await
+        .with_context(|| format!("Failed to canonicalize {}", files_dir.display()))?;
+
+    let mut uploaded = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let filename_raw = item
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .with_context(|| format!("files[{idx}]: missing required string `filename`"))?;
+        let rel_path = sanitize_relative_path(filename_raw)
+            .with_context(|| format!("files[{idx}]"))?;
+
+        let b64 = item.get("content_base64").and_then(|v| v.as_str());
+        let txt = item.get("content_text").and_then(|v| v.as_str());
+        let bytes = match (b64, txt) {
+            (Some(encoded), None) => decode_upload_base64(encoded)
+                .with_context(|| format!("files[{idx}] ({filename_raw})"))?,
+            (None, Some(text)) => text.as_bytes().to_vec(),
+            (Some(_), Some(_)) => {
+                bail!("files[{idx}] ({filename_raw}): provide either content_base64 or content_text, not both")
+            }
+            (None, None) => {
+                bail!("files[{idx}] ({filename_raw}): must provide either content_base64 or content_text")
+            }
+        };
+
+        if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+            bail!(
+                "files[{idx}] ({filename_raw}) exceeds max upload size ({} bytes > {} bytes)",
+                bytes.len(),
+                MAX_UPLOAD_FILE_BYTES
+            );
+        }
+
+        let overwrite = item
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let target = canonical_root.join(&rel_path);
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!("Failed to create parent directory {}", parent.display())
+            })?;
+            let canonical_parent = tokio::fs::canonicalize(parent).await?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                bail!(
+                    "files[{idx}] ({filename_raw}): target escapes files directory via symlink"
+                );
+            }
+        }
+
+        if let Ok(meta) = tokio::fs::symlink_metadata(&target).await {
+            if meta.file_type().is_symlink() {
+                bail!("files[{idx}] ({filename_raw}): refusing to write through symlink");
+            }
+            if meta.is_dir() {
+                bail!("files[{idx}] ({filename_raw}): target path is a directory");
+            }
+            if !overwrite {
+                bail!(
+                    "files[{idx}] ({filename_raw}): file already exists and overwrite=false"
+                );
+            }
+        }
+
+        // Write via sibling temp file and rename for atomicity.
+        let parent = target.parent().unwrap_or(&canonical_root);
+        let tmp = parent.join(format!(".upload-{}.tmp", uuid::Uuid::new_v4()));
+        tokio::fs::write(&tmp, &bytes)
+            .await
+            .with_context(|| format!("Failed to write temp file for {filename_raw}"))?;
+        if let Err(err) = tokio::fs::rename(&tmp, &target).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err)
+                .with_context(|| format!("Failed to finalize upload for {filename_raw}"));
+        }
+
+        let rel_display = rel_path.to_string_lossy().replace('\\', "/");
+        let logical_path = files_dir.join(&rel_path);
+        uploaded.push(json!({
+            "filename": rel_display,
+            "path": logical_path.to_string_lossy(),
+            "desktop_path": format!("/config/Desktop/files/{rel_display}"),
+            "size": bytes.len(),
+        }));
+    }
+
+    Ok(json!({
+        "files_dir": files_dir.to_string_lossy(),
+        "count": uploaded.len(),
+        "uploaded": uploaded,
+    }))
+}
+
+fn resolve_source_root(source: &str, files_dir: &Path) -> Result<PathBuf> {
+    match source {
+        "files" => Ok(files_dir.to_path_buf()),
+        "wechat_received" => resolve_wechat_received_dir(),
+        other => bail!("Unsupported source {other:?} (expected 'files' or 'wechat_received')"),
+    }
+}
+
+fn resolve_wechat_received_dir() -> Result<PathBuf> {
+    // 1. Prefer active account from ~/.wx-cli/config.json (db_dir = .../xwechat_files/<wxid>/db_storage).
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/config"));
+
+    let wx_cfg = home.join(".wx-cli").join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(&wx_cfg) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(db_dir) = v.get("db_dir").and_then(|x| x.as_str()) {
+                if let Some(account_dir) = Path::new(db_dir).parent() {
+                    let msg_file = account_dir.join("msg").join("file");
+                    if msg_file.is_dir() {
+                        return Ok(msg_file);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: scan $HOME/xwechat_files/*/msg/file and $HOME/Documents/xwechat_files/*/msg/file.
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for sub in ["xwechat_files", "Documents/xwechat_files"] {
+        let base = home.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let msg_file = entry.path().join("msg").join("file");
+                if msg_file.is_dir() {
+                    let mtime = std::fs::metadata(&msg_file)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    candidates.push((mtime, msg_file));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(t, _)| *t);
+    candidates
+        .into_iter()
+        .next_back()
+        .map(|(_, p)| p)
+        .context("WeChat received files directory (xwechat_files/<wxid>/msg/file) not found; ensure WeChat is logged in")
+}
+
+async fn handle_list_files(args: &Value, files_dir: &Path) -> Result<Value> {
+    let source = opt_str(args, "source").unwrap_or_else(|| "files".to_string());
+    let root = resolve_source_root(&source, files_dir)?;
+    if source == "files" {
+        let _ = tokio::fs::create_dir_all(&root).await;
+    }
+    let canonical_root = tokio::fs::canonicalize(&root)
+        .await
+        .with_context(|| format!("Cannot access source directory {}", root.display()))?;
+
+    let scan_root = if let Some(subdir) = opt_str(args, "subdir") {
+        let rel = sanitize_relative_path(&subdir)?;
+        let candidate = canonical_root.join(&rel);
+        let canonical = tokio::fs::canonicalize(&candidate)
+            .await
+            .with_context(|| format!("Subdirectory not found: {subdir}"))?;
+        if !canonical.starts_with(&canonical_root) {
+            bail!("Subdirectory escapes root: {subdir}");
+        }
+        canonical
+    } else {
+        canonical_root.clone()
+    };
+
+    let recursive = opt_bool(args, "recursive").unwrap_or(true);
+    let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+    let query_lower = opt_str(args, "query").map(|q| q.to_lowercase());
+
+    let mut entries: Vec<(u64, Value)> = Vec::new();
+    let mut stack = vec![scan_root];
+    while let Some(dir) = stack.pop() {
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(&canonical_root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if let Some(ref q) = query_lower {
+                if !rel_str.to_lowercase().contains(q) {
+                    continue;
+                }
+            }
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mime = guess_mime_type(&path);
+            entries.push((
+                modified_unix,
+                json!({
+                    "filename": rel_str,
+                    "size": meta.len(),
+                    "mime_type": mime,
+                    "modified_unix": modified_unix,
+                }),
+            ));
+        }
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    let total = entries.len();
+    let files: Vec<Value> = entries.into_iter().take(limit).map(|(_, v)| v).collect();
+
+    Ok(json!({
+        "source": source,
+        "root": root.to_string_lossy(),
+        "total": total,
+        "returned": files.len(),
+        "files": files,
+    }))
+}
+
+async fn handle_download_file(args: &Value, files_dir: &Path) -> Result<Vec<Value>> {
+    let filename_raw = req_str(args, "filename")?;
+    let rel_path = sanitize_relative_path(&filename_raw)?;
+    let source = opt_str(args, "source").unwrap_or_else(|| "files".to_string());
+    let encoding = opt_str(args, "encoding").unwrap_or_else(|| "auto".to_string());
+
+    let root = resolve_source_root(&source, files_dir)?;
+    let canonical_root = tokio::fs::canonicalize(&root)
+        .await
+        .with_context(|| format!("Cannot access source directory {}", root.display()))?;
+
+    let target = canonical_root.join(&rel_path);
+    let sym_meta = tokio::fs::symlink_metadata(&target)
+        .await
+        .with_context(|| format!("File not found: {filename_raw}"))?;
+    if sym_meta.file_type().is_symlink() {
+        bail!("Refusing to read through symlink: {filename_raw}");
+    }
+    if !sym_meta.is_file() {
+        bail!("Target is not a regular file: {filename_raw}");
+    }
+    let canonical_target = tokio::fs::canonicalize(&target).await?;
+    if !canonical_target.starts_with(&canonical_root) {
+        bail!("Target escapes root directory: {filename_raw}");
+    }
+
+    let size = sym_meta.len() as usize;
+    if size > MAX_DOWNLOAD_FILE_BYTES {
+        bail!(
+            "File {filename_raw} is too large for MCP download ({size} bytes > {} bytes); download it from the host directory ($HOME/.config/weixin-runtime/files) or the browser Files panel instead",
+            MAX_DOWNLOAD_FILE_BYTES
+        );
+    }
+
+    let bytes = tokio::fs::read(&canonical_target)
+        .await
+        .with_context(|| format!("Failed to read {filename_raw}"))?;
+    let rel_display = rel_path.to_string_lossy().replace('\\', "/");
+    let mime = guess_mime_type(&canonical_target);
+
+    let effective_mode = match encoding.as_str() {
+        "base64" => "base64",
+        "text" => "text",
+        "auto" => {
+            if is_mcp_image_mime(mime) {
+                "image"
+            } else if is_likely_text(mime, &bytes) {
+                "text"
+            } else {
+                "base64"
+            }
+        }
+        other => bail!("Invalid encoding {other:?} (expected 'auto', 'base64', or 'text')"),
+    };
+
+    match effective_mode {
+        "image" => {
+            let meta = json!({
+                "filename": rel_display,
+                "source": source,
+                "size": bytes.len(),
+                "mime_type": mime,
+                "encoding": "image",
+            });
+            let mut out = text_json(&meta);
+            out.push(json!({
+                "type": "image",
+                "data": BASE64.encode(&bytes),
+                "mimeType": mime,
+            }));
+            Ok(out)
+        }
+        "text" => {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("File {filename_raw} is not valid UTF-8; use encoding='base64'"))?;
+            Ok(text_json(&json!({
+                "filename": rel_display,
+                "source": source,
+                "size": text.len(),
+                "mime_type": mime,
+                "encoding": "text",
+                "content_text": text,
+            })))
+        }
+        _ => Ok(text_json(&json!({
+            "filename": rel_display,
+            "source": source,
+            "size": bytes.len(),
+            "mime_type": mime,
+            "encoding": "base64",
+            "content_base64": BASE64.encode(&bytes),
+        }))),
+    }
+}
+
+fn guess_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "log") => "text/plain; charset=utf-8",
+        Some("md" | "markdown") => "text/markdown; charset=utf-8",
+        Some("json") => "application/json",
+        Some("yaml" | "yml") => "text/yaml; charset=utf-8",
+        Some("csv") => "text/csv; charset=utf-8",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("xml") => "application/xml",
+        Some("zip") => "application/zip",
+        Some("tar") => "application/x-tar",
+        Some("gz") => "application/gzip",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("mp4") => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_mcp_image_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+}
+
+fn is_likely_text(mime: &str, bytes: &[u8]) -> bool {
+    if mime.starts_with("text/") || mime == "application/json" || mime == "application/xml" {
+        return std::str::from_utf8(bytes).is_ok();
+    }
+    if mime == "application/octet-stream" && !bytes.contains(&0) {
+        return std::str::from_utf8(bytes).is_ok();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_relative_path_rejects_traversal_and_absolute() {
+        assert!(sanitize_relative_path("").is_err());
+        assert!(sanitize_relative_path("/etc/passwd").is_err());
+        assert!(sanitize_relative_path("../token").is_err());
+        assert!(sanitize_relative_path("a/../../token").is_err());
+        assert!(sanitize_relative_path("a\0b.txt").is_err());
+        assert_eq!(
+            sanitize_relative_path("sub/report.pdf").unwrap(),
+            PathBuf::from("sub/report.pdf")
+        );
+        assert_eq!(
+            sanitize_relative_path("./hello.txt").unwrap(),
+            PathBuf::from("hello.txt")
+        );
+    }
+
+    #[test]
+    fn decode_upload_base64_handles_whitespace_and_data_uri() {
+        assert_eq!(decode_upload_base64("aGVs bG8=\n").unwrap(), b"hello");
+        assert_eq!(
+            decode_upload_base64("data:text/plain;base64,aGVsbG8=").unwrap(),
+            b"hello"
+        );
     }
 }

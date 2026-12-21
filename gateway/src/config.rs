@@ -12,6 +12,7 @@ pub struct GatewayConfig {
     pub subfolder: String,
     pub wx_bin: String,
     pub skill_file: PathBuf,
+    pub files_dir: PathBuf,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
 }
@@ -60,6 +61,17 @@ impl GatewayConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/etc/weixin-runtime/SKILL.md"));
 
+        let files_dir = env::var("SELKIES_FILE_MANAGER_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                env::var("FILE_MANAGER_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/config/files"));
+
         let tls_cert = env::var("GATEWAY_HTTPS_CERT")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -88,6 +100,7 @@ impl GatewayConfig {
             subfolder,
             wx_bin,
             skill_file,
+            files_dir,
             tls_cert,
             tls_key,
         })

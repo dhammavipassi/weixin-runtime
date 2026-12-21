@@ -48,7 +48,7 @@ docker compose up -d
   - `$HOME/.config/weixin-runtime/files` -> `/config/files`（同步关联 Selkies 侧栏「文件」面板与 `/config/Desktop/files` 快捷入口）
 - **同端口统一网关**：
   - **`/` 及所有桌面路径（含 WebSocket、`/pelorus/`、`/api/pelorus/*`）**：HTTP Basic 认证，**用户名随便填（可留空），密码为 `token`**。
-  - **`/mcp`（Streamable HTTP MCP）**：仅接受 `Authorization: Bearer <TOKEN>`，提供 20 个 `wx_*`（历史/搜索/未读/联系人/群成员/朋友圈/公众号/收藏/附件）与 6 个 `ui_*`（Pelorus 窗口树与桌面操作）工具。
+  - **`/mcp`（Streamable HTTP MCP）**：仅接受 `Authorization: Bearer <TOKEN>`，提供 30 个工具：自解释（`get_skill`）、双向文件互传（`upload_files` / `list_files` / `download_file`，支持 `/config/files` 及微信已接收文件目录）、20 个 `wx_*`（历史/搜索/未读/联系人/群成员/朋友圈/公众号/收藏/附件）与 6 个 `ui_*`（Pelorus 窗口树与桌面操作）。
   - **`/skill`**：**无需鉴权，且绝不包含 `TOKEN`**，直接返回 Agent 可读的 Markdown 技能文档。
 - **Linux 容器免 `sudo` 提钥**：`wx` 自动识别 `/config/xwechat_files/<wxid>/db_storage`，并预加载 `libptracer_any.so`（`PR_SET_PTRACER_ANY`），同 UID 运行 `wx init` 即可全量提取加密数据库密钥。
 

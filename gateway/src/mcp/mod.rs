@@ -19,6 +19,7 @@ pub struct McpState {
     pub wx: WxRunner,
     pub pelorus: PelorusClient,
     pub skill_file: std::path::PathBuf,
+    pub files_dir: std::path::PathBuf,
     pub subfolder: String,
     pub token: String,
 }
@@ -156,7 +157,7 @@ async fn handle_jsonrpc_message(
                         "name": "weixin-runtime",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "Unified WeChat Runtime MCP server. Use wx_* tools to query local WeChat history, unread messages, contacts, groups, moments, official account articles, favorites, and attachments; use ui_* tools (Selkies Pelorus) to inspect and operate the live WeChat desktop window. Run wx_doctor first and wx_init if DB keys are not yet extracted."
+                    "instructions": "Unified WeChat Runtime MCP server. Call get_skill first for the complete usage guide and best practices. Use wx_* tools to query local WeChat history, unread messages, contacts, groups, moments, official account articles, favorites, and attachments; use upload_files / list_files / download_file to transfer files between the agent, /config/files, and WeChat received files; use ui_* tools (Selkies Pelorus) to inspect and operate the live WeChat desktop window."
                 }),
             ))
         }
@@ -177,8 +178,7 @@ async fn handle_jsonrpc_message(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let result =
-                tools::dispatch_tool(tool_name, &tool_args, &state.wx, &state.pelorus).await;
+            let result = tools::dispatch_tool(tool_name, &tool_args, headers, is_tls, state).await;
             Some(jsonrpc_ok(req_id, result))
         }
         "resources/list" => Some(jsonrpc_ok(
