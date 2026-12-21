@@ -384,11 +384,12 @@ mod tests {
         let client = reqwest::Client::new();
         let base = format!("http://{gw}");
 
-        // 1. /skill requires NO auth and MUST NOT contain token
+        // 1. /skill requires NO auth, uses generic default 3000/3001 wording, and MUST NOT contain token
         let skill_resp = client.get(format!("{base}/skill")).send().await.unwrap();
         assert_eq!(skill_resp.status(), 200);
         let skill_body = skill_resp.text().await.unwrap();
-        assert!(skill_body.contains(&format!("{base}/mcp")));
+        assert!(skill_body.contains("http://localhost:3000/mcp"));
+        assert!(skill_body.contains("3001"));
         assert!(!skill_body.contains(token));
 
         // 2. Web UI (/) rejects unauthenticated & wrong password, accepts ANY username + password=token
