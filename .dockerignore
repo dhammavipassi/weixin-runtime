@@ -1,0 +1,9 @@
+.git
+.env
+config/
+dist/
+out/
+**/target/
+*.log
+.DS_Store
+__pycache__/

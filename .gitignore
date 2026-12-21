@@ -1,0 +1,10 @@
+/dist/
+/out/
+/query/target/
+/wx-cli/target/
+/gateway/target/
+/config/
+/.env
+*.log
+.DS_Store
+__pycache__/

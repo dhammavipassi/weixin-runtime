@@ -1,0 +1,200 @@
+#!/bin/bash
+set -eu
+
+fail() { echo "weixin-runtime: $*" >&2; exit 1; }
+
+for flag in HARDEN_DESKTOP HARDEN_OPENBOX HARDEN_KEYBINDS DISABLE_OPEN_TOOLS DISABLE_SUDO DISABLE_TERMINALS DISABLE_CLOSE_BUTTON DISABLE_MOUSE_BUTTONS; do
+    setting=${!flag:-false}
+    case ${setting,,} in
+        true|1) fail "$flag belongs to the old image. Configure the required Selkies access restrictions before removing it." ;;
+    esac
+done
+
+# Check if an explicit token/password override was provided via env or secret file.
+explicit_token=""
+for var in TOKEN PASSWORD SELKIES_BASIC_AUTH_PASSWORD; do
+    val="${!var:-}"
+    val="${val%$'\r'}"
+    val="${val%$'\n'}"
+    if [[ -n $val ]]; then
+        explicit_token="$val"
+        break
+    fi
+done
+
+explicit_token_file=""
+if [[ -z $explicit_token ]]; then
+    for var in FILE__TOKEN SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD; do
+        path="${!var:-}"
+        [[ -n $path ]] || continue
+        [[ -f $path && -r $path ]] || fail "Cannot read $var ($path)."
+        val=$(<"$path")
+        val="${val%$'\r'}"
+        val="${val%$'\n'}"
+        [[ -n $val ]] || fail "$var ($path) is empty."
+        explicit_token_file="$path"
+        break
+    done
+fi
+
+# Public ports served by weixin-gateway (Web UI + /mcp + /skill on the same port).
+export GATEWAY_HTTP_PORT="${GATEWAY_HTTP_PORT:-${SELKIES_PORT:-${CUSTOM_PORT:-3000}}}"
+export GATEWAY_HTTPS_PORT="${GATEWAY_HTTPS_PORT:-${SELKIES_HTTPS_PORT:-${CUSTOM_HTTPS_PORT:-3001}}}"
+export SELKIES_INTERNAL_PORT="${SELKIES_INTERNAL_PORT:-18080}"
+
+# Shared file transfer directory (Selkies Files panel + WeChat file picker + host mount).
+export SELKIES_FILE_MANAGER_PATH="${SELKIES_FILE_MANAGER_PATH:-${FILE_MANAGER_PATH:-/config/files}}"
+export FILE_MANAGER_PATH="${SELKIES_FILE_MANAGER_PATH}"
+export SELKIES_FILE_TRANSFERS="${SELKIES_FILE_TRANSFERS:-upload,download}"
+
+# Internal Selkies runs on loopback only behind weixin-gateway; gateway enforces auth & TLS.
+unset PASSWORD SELKIES_BASIC_AUTH_PASSWORD SELKIES_BASIC_AUTH_PASSWORD_FILE FILE__PASSWORD
+if [[ ${PASSWD:-} == mypasswd ]]; then unset PASSWD; fi
+export SELKIES_ENABLE_BASIC_AUTH=false
+export SELKIES_ENABLE_HTTPS=false
+export SELKIES_PORT="${SELKIES_INTERNAL_PORT}"
+export SELKIES_HTTPS_PORT=0
+export SELKIES_UI_TITLE="${SELKIES_UI_TITLE:-${TITLE:-WeChat-Runtime}}"
+export SELKIES_SUBFOLDER="${SELKIES_SUBFOLDER:-${SUBFOLDER:-/}}"
+export SELKIES_PELORUS="${SELKIES_PELORUS:-true}"
+
+if (( EUID == 0 )); then
+    uid=${PUID:-911}
+    gid=${PGID:-911}
+else
+    uid=${PUID:-$EUID}
+    gid=${PGID:-$(id -g)}
+fi
+image_uid=$(id -u ubuntu)
+image_gid=$(id -g ubuntu)
+[[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] || fail "PUID and PGID must be positive numeric IDs."
+
+session=()
+if (( EUID == 0 )); then
+    if [[ $image_uid != "$uid" || $image_gid != "$gid" ]]; then
+        if [[ $image_uid != "$uid" ]] && getent passwd "$uid" >/dev/null; then
+            fail "UID $uid is already assigned to another account in the image. Check PUID against the original container's UID."
+        fi
+        if ! getent group "$gid" >/dev/null; then groupadd -g "$gid" "wechat-gid-$gid"; fi
+        usermod -d /nonexistent ubuntu
+        usermod -u "$uid" -g "$gid" ubuntu
+        usermod -d /config ubuntu
+        chown -R "$uid:$gid" /etc/service
+    fi
+    session_groups=$(id -G ubuntu)
+    for extra_gid in $(id -G); do
+        if [[ $extra_gid != 0 && " $session_groups " != *" $extra_gid "* ]]; then
+            session_groups+=" $extra_gid"
+        fi
+    done
+    for device in /dev/dri/card* /dev/dri/renderD*; do
+        [[ -c $device ]] || continue
+        device_gid=$(stat -c %g "$device")
+        if [[ $device_gid != 0 && " $session_groups " != *" $device_gid "* ]]; then
+            session_groups+=" $device_gid"
+        fi
+    done
+    session=(setpriv --reuid="$uid" --regid="$gid" --groups="${session_groups// /,}")
+    if ! "${session[@]}" sh -c 'test -w /config && test -x /config'; then
+        read -r previous_owner previous_mode < <(stat -c '%u:%g %a' /config)
+        mount_gid=$gid
+        if [[ -g /config ]]; then mount_gid=${previous_owner#*:}; fi
+        chown "$uid:$mount_gid" /config || fail "Cannot prepare /config for $uid:$gid. Check the host volume permissions."
+        trap 'chown "$previous_owner" /config && chmod "$previous_mode" /config' EXIT
+        if [[ $(stat -c %a /config) != "$previous_mode" ]]; then chmod "$previous_mode" /config; fi
+    fi
+    # Also ensure the shared transfer subdirectory is writable if bind-mounted separately.
+    if [[ -d "$SELKIES_FILE_MANAGER_PATH" ]] && ! "${session[@]}" test -w "$SELKIES_FILE_MANAGER_PATH"; then
+        chown "$uid:$gid" "$SELKIES_FILE_MANAGER_PATH" 2>/dev/null || true
+    fi
+elif [[ $EUID != "$uid" || $(id -g) != "$gid" || $image_uid != "$uid" ]]; then
+    fail "Compose user: overrides account setup. Remove user: and set PUID/PGID to the original container's IDs."
+fi
+
+# Check the shared directories the session uses.
+"${session[@]}" /bin/bash -eu <<'CHECK'
+for path in /config /config/xwechat_files /config/.xwechat /config/.config /config/.local /config/.config/openbox /config/.wx-cli; do
+    if [[ -e $path || -L $path ]]; then
+        if [[ ! -d $path || ! -r $path || ! -w $path || ! -x $path ]]; then
+            echo "weixin-runtime: $(id -u):$(id -g) cannot use $path. Check PUID/PGID or host volume permissions." >&2
+            exit 1
+        fi
+    fi
+done
+CHECK
+
+# Prepare shared file-transfer directory & Desktop shortcut symlink as the session user.
+"${session[@]}" /bin/bash -eu -s -- "$SELKIES_FILE_MANAGER_PATH" <<'PREP_FILES'
+files_dir="$1"
+mkdir -p "$files_dir" /config/Desktop
+if [[ "$files_dir" != "/config/Desktop" && ! -e /config/Desktop/files && ! -L /config/Desktop/files ]]; then
+    ln -s "$files_dir" /config/Desktop/files
+fi
+PREP_FILES
+
+# Resolve or auto-generate strong token under /config/token (host: $HOME/.config/weixin-runtime/token).
+if [[ -n $explicit_token ]]; then
+    export TOKEN="$explicit_token"
+    unset TOKEN_FILE
+elif [[ -n $explicit_token_file ]]; then
+    export TOKEN_FILE="$explicit_token_file"
+    unset TOKEN
+else
+    TOKEN_FILE="${TOKEN_FILE:-/config/token}"
+    export TOKEN_FILE
+    unset TOKEN
+    "${session[@]}" /bin/bash -eu -s -- "$TOKEN_FILE" <<'INIT_TOKEN'
+token_file="$1"
+mkdir -p "$(dirname "$token_file")"
+if [[ -f "$token_file" && -s "$token_file" ]]; then
+    if [[ ! -r "$token_file" ]]; then
+        echo "weixin-runtime: cannot read token file $token_file" >&2
+        exit 1
+    fi
+    chmod 600 "$token_file" 2>/dev/null || true
+    echo "weixin-runtime: using existing token from $token_file (host: \$HOME/.config/weixin-runtime/token)"
+else
+    umask 077
+    tmp="${token_file}.tmp.$$"
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$token_file"
+    echo "weixin-runtime: generated strong token at $token_file (host: \$HOME/.config/weixin-runtime/token)"
+fi
+INIT_TOKEN
+fi
+
+if [[ -f /config/ssl/cert.pem && -f /config/ssl/cert.key ]]; then
+    if [[ -z ${GATEWAY_HTTPS_KEY:-${SELKIES_HTTPS_KEY:-}} ]] && ! "${session[@]}" test -r /config/ssl/cert.key; then
+        fail "The session user cannot read /config/ssl/cert.key. Check its owner and PUID/PGID."
+    fi
+    export GATEWAY_HTTPS_CERT="${GATEWAY_HTTPS_CERT:-${SELKIES_HTTPS_CERT:-/config/ssl/cert.pem}}"
+    export GATEWAY_HTTPS_KEY="${GATEWAY_HTTPS_KEY:-${SELKIES_HTTPS_KEY:-/config/ssl/cert.key}}"
+fi
+unset SELKIES_HTTPS_CERT SELKIES_HTTPS_KEY
+
+# Migrate Openbox window rules if upgrading from an older profile.
+"${session[@]}" /bin/bash -eu <<'MIGRATE'
+rc="$HOME/.config/openbox/rc.xml"
+wildcard='<application class="*"><maximized>yes</maximized></application>'
+wechat_default='<application class="wechat">[[:space:]]*<maximized>no</maximized>'
+qq_default='<application class="QQ">[[:space:]]*<maximized>no</maximized>'
+if [[ -f $rc && ! -L $rc && -w $rc ]] && grep -zEq "$wechat_default" "$rc"; then
+    if grep -Fq "$wildcard" "$rc" && ! grep -Fq '<!-- Pelorus fixed-size windows -->' "$rc"; then
+        sed -i '/<application class="[*]"><maximized>yes<\/maximized><\/application>/i\  <!-- Pelorus fixed-size windows -->\n  <application class="wechat"><maximized>no</maximized></application>\n  <application class="QQ"><maximized>no</maximized></application>\n  <application class="Selkies-desktop"><maximized>no</maximized></application>' "$rc"
+    fi
+
+    defaults=/etc/xdg/openbox/rc.xml
+    if [[ -r $defaults ]] && grep -zEq "$wechat_default[[:space:]]*</application>[[:space:]]*$qq_default" "$rc" &&
+        search_rule=$(grep -o '<application class="wechat" type="utility"[^>]*>.*</application>' "$defaults") &&
+        ! grep -Fq "$search_rule" "$rc"; then
+        SEARCH_RULE="$search_rule" perl -0777 -pi -e '
+            s{<!--.*?-->(*SKIP)(*F)|<application class="wechat">|</applications>}
+             {$ENV{SEARCH_RULE}\n  $&}s;
+        ' "$rc"
+    fi
+fi
+/scripts/refresh-menu.sh
+MIGRATE
+
+exec "${session[@]}" /etc/container-entrypoint.sh "$@"

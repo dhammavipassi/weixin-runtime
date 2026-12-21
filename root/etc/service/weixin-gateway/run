@@ -1,0 +1,23 @@
+#!/bin/bash
+set -e
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-ubuntu}"
+until [ -f "${XDG_RUNTIME_DIR}/container-env" ]; do sleep 0.5; done
+# shellcheck disable=SC1091
+. "${XDG_RUNTIME_DIR}/container-env"
+
+# Strip Selkies media/input LD_PRELOAD interposers from the HTTP/MCP gateway process.
+if [ -n "${LD_PRELOAD:-}" ]; then
+  kept=""
+  rest="${LD_PRELOAD}"
+  while [ -n "${rest}" ]; do
+    entry="${rest%%:*}"
+    case "${rest}" in *:*) rest="${rest#*:}" ;; *) rest="" ;; esac
+    case "${entry}" in
+      "${SELKIES_INTERPOSER:-$}"|"${SELKIES_WEBCAM_INTERPOSER:-$}"|"${FAKE_UDEV_LIB:-$}") continue ;;
+    esac
+    kept="${kept:+${kept}:}${entry}"
+  done
+  export LD_PRELOAD="${kept}"
+fi
+
+exec /usr/local/bin/weixin-gateway
