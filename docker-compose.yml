@@ -21,8 +21,9 @@ services:
     # cap_add:
     #   - SYS_PTRACE
     ports:
-      - "${HTTP_PORT:-3000}:${GATEWAY_HTTP_PORT:-${SELKIES_PORT:-3000}}"
-      - "${HTTPS_PORT:-3001}:${GATEWAY_HTTPS_PORT:-${SELKIES_HTTPS_PORT:-3001}}"
+      # 绑定回环：与机群口径一致（微信数据敏感），远程访问经 Tailscale 再反代
+      - "127.0.0.1:${HTTP_PORT:-3000}:${GATEWAY_HTTP_PORT:-${SELKIES_PORT:-3000}}"
+      - "127.0.0.1:${HTTPS_PORT:-3001}:${GATEWAY_HTTPS_PORT:-${SELKIES_HTTPS_PORT:-3001}}"
     restart: unless-stopped
     environment:
       - PUID=${PUID:-1000}
