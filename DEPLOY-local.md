@@ -2,6 +2,26 @@
 
 > 上游：github.com/ninehills/weixin-runtime · 本仓为防 DMCA 下线的 fork + 本地部署定制。
 
+## ⏸️ 当前状态：冬眠待机（2026-12-22 Owner 决策）
+
+经全面迁移评估，**不迁移任何现役微信号**（macOS 双号生态含五条解密链/九个消费系统，
+视频号 MITM 录制与 cua-bridge 发送硬闸门在容器侧无替代，历史连续性断裂代价过高）。
+容器已 `docker compose stop` 进入冬眠，daily-sync registry `expected_state: on_demand`。
+
+**唤醒 SOP**（未来要用时）：
+1. 决定喂哪个号——**强烈建议专号专用/沙箱小号**，严禁直接扫现役两号（会互踢 macOS 端）
+2. `cd ~/Github_projects/weixin-runtime && docker compose up -d`
+3. 浏览器 `http://localhost:3100`（密码 `cat ~/.config/weixin-runtime/token`）扫码
+4. QR 太小/窗口异常时：`docker cp scripts/qr-magnifier.sh weixin-runtime:/tmp/ && docker exec -d weixin-runtime sh /tmp/qr-magnifier.sh`，再 `cd ~/.config/weixin-runtime/files/qr-live && python3 -m http.server 3102` 开放大镜页
+5. 登录后 `docker exec -it weixin-runtime wx init && wx doctor` 验收解密链
+6. 唤醒后把 daily-sync registry 的 `expected_state` 改回 `running`
+
+**已知注意事项**（评估期实测）：
+- HiDPI/Retina 客户端下登录窗按 scale=2.0 渲染是上游设计行为（SKILL.md），非故障
+- 微信进程被杀（pkill）若发生在登录确认中途会写坏 `xwechat_files/all_users/login`，
+  症状是 QR 永久转圈；修法=备份后移除 login 目录重启（旧备份 `login.bak.*` 仍在数据卷）
+- 切勿在登录流程进行中重启/kill 微信进程
+
 ## 部署事实
 
 | 项 | 值 |
@@ -59,4 +79,4 @@
 - [x] `/skill` 免鉴权 200；`/` 无凭据 401、带 Basic 200
 - [x] MCP initialize + tools/list = 30 工具全量；`wx_doctor` 端到端调用回执正常
 - [x] 浏览器桌面流渲染正常，微信登录二维码窗口可见（截图验证）
-- [ ] 扫码登录后的 `wx init` / 解密 / 消息收发 —— 待用户首次扫码
+- [ ] 扫码登录后的 `wx init` / 解密 / 消息收发 —— 暂缓（2026-12-22 决策冬眠待机，唤醒 SOP 见文首）
