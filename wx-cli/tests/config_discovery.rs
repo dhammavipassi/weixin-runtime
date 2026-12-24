@@ -171,11 +171,57 @@ fn wx_config_and_cli_dir_keep_two_account_daemons_isolated() {
             expected_db.display(),
             log_text
         );
+        assert!(
+            state_dir.join("cache").is_dir(),
+            "account cache dir must live under its own WX_CLI_DIR: {}",
+            state_dir.display()
+        );
     }
 
     assert!(
         !default_sock.exists(),
         "default fallback daemon socket must not be used: {}",
         default_sock.display()
+    );
+    assert!(
+        !fixture.home.join(".wx-cli/cache").exists(),
+        "account daemons must not write cache into default $HOME/.wx-cli/cache"
+    );
+    assert!(
+        !fixture.home.join(".wx-cli/daemon.log").exists(),
+        "account daemons must not write logs into default $HOME/.wx-cli"
+    );
+}
+
+#[test]
+fn wx_cli_dir_alone_resolves_config_and_state_without_default_fallback() {
+    let fixture = Fixture::new();
+    let account_state = &fixture.account_states[1];
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wx"));
+    cmd.current_dir(&fixture.home)
+        .env_clear()
+        .env("HOME", &fixture.home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("WX_CLI_DIR", account_state)
+        .args(["sessions", "-n", "1", "--json"]);
+
+    let out = run_with_timeout(cmd, Duration::from_secs(15), "wx sessions with WX_CLI_DIR only");
+    assert!(
+        out.status.code().is_some(),
+        "sessions should exit normally; stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(account_state.join("daemon.sock").exists());
+    assert!(account_state.join("daemon.pid").exists());
+    let log_text = fs::read_to_string(account_state.join("daemon.log")).unwrap();
+    assert!(
+        log_text.contains(&format!("DB_DIR: {}", fixture.root.join("account2-db").display())),
+        "WX_CLI_DIR-only resolution must load config from that dir, log:\n{}",
+        log_text
+    );
+    assert!(
+        !fixture.home.join(".wx-cli/daemon.sock").exists(),
+        "WX_CLI_DIR-only resolution must not touch default $HOME/.wx-cli socket"
     );
 }
