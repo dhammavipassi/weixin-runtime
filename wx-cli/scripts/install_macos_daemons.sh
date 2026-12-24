@@ -48,7 +48,7 @@ doc = {
         "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     },
     "RunAtLoad": True,
-    "KeepAlive": {"SuccessfulExit": False},
+    "KeepAlive": True,
     "ThrottleInterval": 10,
     "WorkingDirectory": cli_dir,
     "StandardOutPath": cli_dir + "/daemon.log",
@@ -59,5 +59,12 @@ with open(plist_path, "wb") as fh:
 PY
   chmod 644 "$plist"
   launchctl bootstrap "gui/${uid}" "$plist"
+  for _ in $(seq 1 40); do
+    if launchctl print "gui/${uid}/${label}" 2>/dev/null | grep -q "state = running" && [ -S "$cli_dir/daemon.sock" ]; then
+      break
+    fi
+    sleep 0.5
+  done
+  launchctl print "gui/${uid}/${label}" | grep -E "state =|pid =" | head -2
   echo "installed and loaded $label"
 done
