@@ -24,6 +24,11 @@ Linux 微信桌面（Selkies WebRTC 桌面 + Pelorus 桌面 API）与 wx-cli 本
 - `wechat-cua-bridge` = macOS 微信 GUI 后台 CUA 操作
 - 本仓 = Docker 内 Linux 微信，统一 HTTP MCP（30 工具）独立运行环境
 
+## 本机 macOS wx-cli 生产源（`wx-cli/`）
+
+- `~/.local/bin/wx` 仅从本仓 `wx-cli/` 源码执行 `cargo build --release` 后以新 inode `install -m 755` 安装，不用外部 release 二进制覆盖（`wx-cli/` 实现 `WX_CONFIG` / `WX_CLI_DIR` 多账号隔离，供 `wx.sh` 与 `social-interaction-hub` 使用）。
+- 常驻 daemon 由 LaunchAgent `com.dhammavipassi.wx-cli-account{1,2}` 托管（安装脚本 `wx-cli/scripts/install_macos_daemons.sh`），重启用 `launchctl kickstart -k gui/$(id -u)/<label>`；不要手动以未授权 bash 拉起账号 2 daemon。
+
 ## 验收
 
 ```bash

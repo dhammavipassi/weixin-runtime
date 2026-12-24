@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Install per-account wx-cli LaunchAgents on macOS.
-# ProgramArguments[0] is a non-platform Python interpreter already granted
-# access to WeChat containers so restart-safe daemon respawns pass System Policy.
+# Install per-account wx-cli LaunchAgents rooted at a non-platform Python interpreter.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,11 +28,11 @@ for account in 1 2; do
     sleep 1
   fi
 
-  # Stop any unmanaged daemon before the LaunchAgent takes ownership of the socket.
   WX_CONFIG="$cli_dir/config.json" WX_CLI_DIR="$cli_dir" "$WX_BIN" daemon stop >/dev/null 2>&1 || true
 
   python3 - "$plist" "$label" "$TCC_PYTHON" "$SCRIPT_DIR/macos_daemon_launcher.py" "$WX_BIN" "$cli_dir" <<'PY'
 import plistlib, sys
+from pathlib import Path
 
 plist_path, label, py, launcher, wx_bin, cli_dir = sys.argv[1:7]
 doc = {
@@ -46,7 +44,7 @@ doc = {
         "--cli-dir", cli_dir,
     ],
     "EnvironmentVariables": {
-        "HOME": str(__import__("pathlib").Path.home()),
+        "HOME": str(Path.home()),
         "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
     },
     "RunAtLoad": True,

@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Launch wx-daemon in the foreground under a LaunchAgent root process.
-
-macOS System Policy (kTCCServiceSystemPolicyAppDataDetailed) checks the
-LaunchAgent's root executable when reading another app's container. Apple
-platform binaries such as /bin/bash cannot be granted this consent, whereas
-the user Python interpreter that runs the vault refresh is already granted.
-Running this script as ProgramArguments[1] with ProgramArguments[0] set to
-that interpreter and then execve()ing wx keeps the daemon on the foreground
-path (clean SIGTERM handling, socket/pid cleanup, single-instance lock) while
-preserving the LaunchAgent's TCC attribution across execve.
-"""
+"""Start wx-daemon in foreground mode under a container-authorized interpreter."""
 
 from __future__ import annotations
 
