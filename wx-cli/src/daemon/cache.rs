@@ -303,9 +303,15 @@ impl DbCache {
         }))
     }
 
-    /// 查询用连接：优先 SQLCipher 在线打开加密源，失败再退回解密缓存。
+    /// 查询用连接：默认只走解密缓存，**不**直接打开微信活的 WAL 数据库。
     ///
-    /// 大库（message_0/1）上 online 路径避免 10s+ 全量解密。
+    /// 原因（2026-12-24 事故）：即使 `SQLITE_OPEN_READ_ONLY`，SQLite 在 WAL 模式下
+    /// 仍会以 O_RDWR 附加 `<db>-shm` 共享内存索引；一旦触发 wal-index 重建/截断，
+    /// 宿主微信已经 mmap 的页面立即失去后备文件，微信下次触碰 wal-index 增长槽位
+    /// 时在 `bzero` 里 SIGBUS 崩溃（crashpad 统一签名
+    /// `EXC_BAD_ACCESS/KERN_INVALID_ADDRESS` + `apfs_pagein ... error 22`）。
+    /// 与 `social-interaction-hub/src/social_hub/core/sqlite_snapshot.py` 契约一致：
+    /// 活库永不直连。要临时恢复在线直读（自担风险）可设 `WX_ONLINE_OPEN=1`。
     pub async fn open_query_conn(&self, rel_key: &str) -> Result<Option<(Connection, CacheMode)>> {
         let Some(key_hex) = self.key_hex(rel_key) else {
             return Ok(None);
@@ -315,22 +321,25 @@ impl DbCache {
             return Ok(None);
         }
 
-        let src2 = src.clone();
-        let key2 = key_hex.clone();
-        let online = tokio::task::spawn_blocking(move || sqlcipher::open_encrypted_readonly(&src2, &key2))
-            .await
-            .context("online open task join failed")?;
+        if std::env::var_os("WX_ONLINE_OPEN").is_some() {
+            let src2 = src.clone();
+            let key2 = key_hex.clone();
+            let online =
+                tokio::task::spawn_blocking(move || sqlcipher::open_encrypted_readonly(&src2, &key2))
+                    .await
+                    .context("online open task join failed")?;
 
-        match online {
-            Ok(conn) => {
-                // 不刷屏：仅在 debug 或首次可考虑日志；这里用安静路径
-                return Ok(Some((conn, CacheMode::Online)));
-            }
-            Err(e) => {
-                eprintln!(
-                    "[cache] online 打开失败 {}，回退解密缓存: {:#}",
-                    rel_key, e
-                );
+            match online {
+                Ok(conn) => {
+                    // 不刷屏：仅在 debug 或首次可考虑日志；这里用安静路径
+                    return Ok(Some((conn, CacheMode::Online)));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[cache] online 打开失败 {}，回退解密缓存: {:#}",
+                        rel_key, e
+                    );
+                }
             }
         }
 
