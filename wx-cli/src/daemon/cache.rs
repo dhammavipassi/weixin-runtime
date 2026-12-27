@@ -145,12 +145,17 @@ impl DbCache {
     }
 
     /// 打开解密产物做 cheap 校验（sqlite_master），防止错 key 粘住 CacheHit。
+    ///
+    /// 失败语义如实化（2026-12-27）：探测失败的含义是「解密产物不可读」——
+    /// 历史上最常见的真实原因不是密钥错误（密钥在 Path 3 前有独立 HMAC 校验），
+    /// 而是 WAL 重放写坏了页 1。旧文案「（密钥可能错误）」是写死的猜测，
+    /// 曾误导运维方向；底层 sqlite 错误才是诊断面，必须原样进入错误文本。
     fn probe_decrypted_db(path: &Path) -> Result<()> {
         let conn = Connection::open(path)
             .with_context(|| format!("探测打开解密缓存失败: {}", path.display()))?;
         let n: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-            .context("解密缓存 sqlite_master 探测失败（密钥可能错误）")?;
+            .map_err(|e| anyhow::anyhow!("解密产物不可读（sqlite_master 探测失败）: {e}"))?;
         let _ = n;
         Ok(())
     }
@@ -545,7 +550,7 @@ impl DbCache {
                 let tmp2 = tmp.clone();
                 let wal_path2 = wal_path.clone();
                 let key_copy = enc_key_bytes;
-                tokio::task::spawn_blocking(move || {
+                let path2_result: Result<()> = tokio::task::spawn_blocking(move || {
                     if tmp2.exists() {
                         let _ = std::fs::remove_file(&tmp2);
                     }
@@ -558,31 +563,51 @@ impl DbCache {
                     Self::probe_decrypted_db(&tmp2)?;
                     Ok::<_, anyhow::Error>(())
                 })
-                .await??;
-                eprintln!(
-                    "[cache] WAL 增量 {} ({}ms)",
-                    rel_key,
-                    t0.elapsed().as_millis()
-                );
+                .await?;
 
-                let committed = {
-                    let mut inner = self.inner.lock().await;
-                    self.commit_cache_product(
-                        epoch_start,
-                        &enc_key_hex,
+                if let Err(err) = path2_result {
+                    // 增量失败的语义分诊（2026-12-27 修复）：
+                    // - 复制/IO 类失败 → 直传（重解密不会更好）；
+                    // - apply_wal / probe 失败 → 缓存产物已不可信，与其把错抛给调用方
+                    //   让该轮整体降级（freshness 整批 skip），不如在同一 per-key 锁内
+                    //   直接回退 Path 3 全量解密自愈——代价是一次 ~3-4s 解密，
+                    //   收益是该轮立即可用且后续 CacheHit 恢复健康。
+                    //   （根因修复前这里曾是成块失败的放大器：每次重试都重新制造坏页。）
+                    let msg = format!("{err:#}");
+                    if msg.contains("复制缓存到 temp 失败") {
+                        return Err(err);
+                    }
+                    eprintln!(
+                        "[cache] WAL 增量失败 {}，回退全量解密: {}",
+                        rel_key, msg
+                    );
+                    // 落穿到下面 Path 3
+                } else {
+                    eprintln!(
+                        "[cache] WAL 增量 {} ({}ms)",
                         rel_key,
-                        &tmp,
-                        &out_path,
-                        db_mt,
-                        wal_mt,
-                        CacheMode::WalIncremental,
-                        &mut inner,
-                    )?
-                };
-                if committed.is_some() {
-                    self.save_persistent().await;
+                        t0.elapsed().as_millis()
+                    );
+
+                    let committed = {
+                        let mut inner = self.inner.lock().await;
+                        self.commit_cache_product(
+                            epoch_start,
+                            &enc_key_hex,
+                            rel_key,
+                            &tmp,
+                            &out_path,
+                            db_mt,
+                            wal_mt,
+                            CacheMode::WalIncremental,
+                            &mut inner,
+                        )?
+                    };
+                    if committed.is_some() {
+                        self.save_persistent().await;
+                    }
+                    return Ok(committed);
                 }
-                return Ok(committed);
             }
         }
 
