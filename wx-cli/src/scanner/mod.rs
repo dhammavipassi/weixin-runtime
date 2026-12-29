@@ -9,6 +9,139 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) mod private_temp {
+    use anyhow::{bail, Context, Result};
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    /// 在共享临时目录中安全创建的私有随机目录（mode 0700，退出自动清理）。
+    /// 防护 CWE-377 / CWE-59：禁止预测性路径名、禁止复用已有目录、禁止跟随符号链接。
+    /// （移植自上游 wx-cli-again 1e65ded 安全修复）
+    pub(crate) struct PrivateTempDir {
+        path: PathBuf,
+    }
+
+    impl PrivateTempDir {
+        pub(crate) fn create(prefix: &str) -> Result<Self> {
+            Self::create_in(&std::env::temp_dir(), prefix)
+        }
+
+        pub(crate) fn create_in(base: &Path, prefix: &str) -> Result<Self> {
+            let mut last_err = None;
+            for _ in 0..16 {
+                let token = random_hex_16()?;
+                let dir = base.join(format!("{prefix}-{token}"));
+                let mut builder = DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => {
+                        if let Err(e) = verify_private_dir(&dir) {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            return Err(e);
+                        }
+                        return Ok(Self { path: dir });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!("创建私有临时目录失败: {}", dir.display())
+                        });
+                    }
+                }
+            }
+            bail!(
+                "多次尝试创建随机私有临时目录均冲突: {:?}",
+                last_err
+            )
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// 二次校验目录仍为当前有效用户拥有且权限严格为 0700（非符号链接）。
+        pub(crate) fn verify(&self) -> Result<()> {
+            verify_private_dir(&self.path)
+        }
+
+        /// 以 O_CREAT | O_EXCL + 0600 原子创建新文件并写入内容，拒绝已有文件或符号链接。
+        pub(crate) fn create_exclusive_file(&self, name: &str, contents: &[u8]) -> Result<PathBuf> {
+            if name.is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+            {
+                bail!("非法临时文件名: {name}");
+            }
+            self.verify()?;
+            let file_path = self.path.join(name);
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file_path)
+                .with_context(|| format!("独占创建临时文件失败: {}", file_path.display()))?;
+            f.write_all(contents)
+                .with_context(|| format!("写入临时文件失败: {}", file_path.display()))?;
+            f.flush()?;
+            Ok(file_path)
+        }
+    }
+
+    impl Drop for PrivateTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) fn verify_private_dir(dir: &Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(dir)
+            .with_context(|| format!("读取临时目录元数据失败: {}", dir.display()))?;
+        if !meta.file_type().is_dir() {
+            bail!("临时目录不是普通目录（疑似符号链接替换）: {}", dir.display());
+        }
+        let expected_uid = unsafe { libc::geteuid() };
+        if meta.uid() != expected_uid {
+            bail!(
+                "临时目录属主异常（期望 uid={}，实际 uid={}）: {}",
+                expected_uid,
+                meta.uid(),
+                dir.display()
+            );
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            bail!(
+                "临时目录权限异常（期望 0700，实际 {:04o}）: {}",
+                mode,
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn random_hex_16() -> Result<String> {
+        let mut buf = [0u8; 16];
+        let mut f = std::fs::File::open("/dev/urandom")
+            .context("打开 /dev/urandom 失败，无法生成随机临时目录名")?;
+        f.read_exact(&mut buf)
+            .context("读取 /dev/urandom 失败")?;
+        let mut s = String::with_capacity(32);
+        for b in buf {
+            s.push_str(&format!("{b:02x}"));
+        }
+        Ok(s)
+    }
+}
+
 /// 返回当前正在运行的微信主进程 PID 列表。
 ///
 /// - Windows：微信 4.x 主进程名为 `Weixin.exe`（4.0 以前为 `WeChat.exe`），两者都认；
