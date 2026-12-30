@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod meta;
+pub mod packed;
 pub mod query;
 pub mod server;
 pub mod shard_meta;

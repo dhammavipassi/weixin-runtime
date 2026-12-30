@@ -48,6 +48,9 @@ pub struct Cli {
     /// 在 meta 里暴露真实 shard 路径（调试用）
     #[arg(long, global = true, hide = true)]
     debug_source: bool,
+    /// 脱敏输出中的敏感凭据与个人隐私（API Key、Token、URL 凭据、PEM、手机号、邮箱、身份证号）
+    #[arg(long, global = true)]
+    redact: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -452,6 +455,7 @@ pub fn run() {
 fn dispatch(cli: Cli) -> Result<()> {
     let base_with_meta = cli.with_meta;
     let base_debug_source = cli.debug_source;
+    output::set_global_redact(cli.redact);
     match cli.command {
         Commands::Init {
             force,
@@ -724,6 +728,20 @@ mod clap_msg_type_wiring_tests {
             }
             _ => panic!("expected Timeline"),
         }
+    }
+
+    #[test]
+    fn global_redact_flag_parses_after_subcommand() {
+        let cli = Cli::try_parse_from(["wx", "history", "someone", "--redact"])
+            .expect("global --redact should parse after subcommand");
+        assert!(cli.redact);
+    }
+
+    #[test]
+    fn redact_defaults_off_negative_control() {
+        let cli = Cli::try_parse_from(["wx", "history", "someone"])
+            .expect("history without --redact should parse");
+        assert!(!cli.redact);
     }
 
     #[test]

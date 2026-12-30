@@ -1,4 +1,21 @@
 use chrono::{Local, TimeZone};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static GLOBAL_REDACT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_global_redact(enabled: bool) {
+    GLOBAL_REDACT.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_global_redact() -> bool {
+    GLOBAL_REDACT.load(Ordering::Relaxed)
+}
+
+pub fn apply_redact(value: &mut serde_json::Value, enabled: bool) {
+    if enabled {
+        crate::privacy::redact_value(value);
+    }
+}
 
 /// 输出格式
 pub enum Fmt {
@@ -29,6 +46,15 @@ pub fn resolve(json: bool) -> Fmt {
 }
 
 pub fn print_value(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
+    if is_global_redact() {
+        let mut copy = value.clone();
+        apply_redact(&mut copy, true);
+        return print_value_raw(&copy, fmt);
+    }
+    print_value_raw(value, fmt)
+}
+
+fn print_value_raw(value: &serde_json::Value, fmt: &Fmt) -> anyhow::Result<()> {
     match fmt {
         Fmt::Json => println!("{}", serde_json::to_string_pretty(value)?),
         Fmt::Yaml => print!("{}", serde_yaml::to_string(value)?),
@@ -127,4 +153,27 @@ fn fmt_meta_ts(ts: i64) -> String {
         .single()
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
         .unwrap_or_else(|| ts.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_redact;
+    use serde_json::json;
+
+    #[test]
+    fn apply_redact_disabled_is_negative_control() {
+        let mut value = json!({"content": "电话 13812345678 token sk-proj-abcdefghijklmnop1234"});
+        let original = value.clone();
+        apply_redact(&mut value, false);
+        assert_eq!(value, original);
+    }
+
+    #[test]
+    fn apply_redact_enabled_masks_user_visible_text() {
+        let mut value = json!({"content": "电话 13812345678 token sk-proj-abcdefghijklmnop1234"});
+        apply_redact(&mut value, true);
+        let content = value["content"].as_str().unwrap();
+        assert!(content.contains("138****5678"));
+        assert!(content.contains("[REDACTED_TOKEN]"));
+    }
 }

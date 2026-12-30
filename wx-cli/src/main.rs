@@ -1,5 +1,6 @@
 mod config;
 mod ipc;
+mod privacy;
 mod crypto;
 mod scanner;
 mod daemon;

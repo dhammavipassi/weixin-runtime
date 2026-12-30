@@ -30,26 +30,38 @@ pub fn cmd_export(
         debug_source,
     };
 
-    let resp = transport::send(req)?;
+    let mut resp = transport::send(req)?;
+    super::output::apply_redact(&mut resp.data, super::output::is_global_redact());
     emit_warnings(&resp.data);
-    let messages = resp.data["messages"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let chat_name = resp.data["chat"].as_str().unwrap_or("").to_string();
-    let is_group = resp.data["is_group"].as_bool().unwrap_or(false);
+    let (text, count) = format_export_data(&resp.data, &format)?;
+
+    match output {
+        Some(path) => {
+            std::fs::write(&path, &text)?;
+            println!("已导出 {} 条消息到 {}", count, path);
+        }
+        None => println!("{}", text),
+    }
+
+    Ok(())
+}
+
+fn format_export_data(data: &serde_json::Value, format: &str) -> Result<(String, usize)> {
+    let messages = data["messages"].as_array().cloned().unwrap_or_default();
+    let chat_name = data["chat"].as_str().unwrap_or("").to_string();
+    let is_group = data["is_group"].as_bool().unwrap_or(false);
     let count = messages.len();
 
-    let text = match format.as_str() {
-        "json" => serde_json::to_string_pretty(&resp.data)?,
-        "yaml" => serde_yaml::to_string(&resp.data)?,
+    let text = match format {
+        "json" => serde_json::to_string_pretty(data)?,
+        "yaml" => serde_yaml::to_string(data)?,
         "txt" => {
             let group_str = if is_group { "[群]" } else { "" };
             let mut lines = vec![format!(
                 "=== {}{} ({} 条) ===\n",
                 chat_name, group_str, count
             )];
-            if let Some(warn) = warning_block_text(&resp.data) {
+            if let Some(warn) = warning_block_text(data) {
                 lines.push(warn);
                 lines.push(String::new());
             }
@@ -73,7 +85,7 @@ pub fn cmd_export(
                 format!("# {}{}", chat_name, group_str),
                 format!("\n> 导出 {} 条消息\n", count),
             ];
-            if let Some(warn) = warning_block_markdown(&resp.data) {
+            if let Some(warn) = warning_block_markdown(data) {
                 lines.push(warn);
             }
             for m in &messages {
@@ -91,13 +103,59 @@ pub fn cmd_export(
         }
     };
 
-    match output {
-        Some(path) => {
-            std::fs::write(&path, &text)?;
-            println!("已导出 {} 条消息到 {}", count, path);
-        }
-        None => println!("{}", text),
+    Ok((text, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_export_data;
+    use crate::cli::output::apply_redact;
+    use serde_json::json;
+
+    fn sample_export_payload() -> serde_json::Value {
+        json!({
+            "chat": "测试会话",
+            "is_group": false,
+            "messages": [
+                {
+                    "time": "2026-12-30 10:00",
+                    "sender": "Alice",
+                    "content": "联系 13812345678 或 alice@example.com"
+                }
+            ]
+        })
     }
 
-    Ok(())
+    #[test]
+    fn export_redacts_markdown_and_txt_when_enabled() {
+        let mut data = sample_export_payload();
+        apply_redact(&mut data, true);
+
+        let (md, count_md) = format_export_data(&data, "markdown").unwrap();
+        assert_eq!(count_md, 1);
+        assert!(md.contains("138****5678"));
+        assert!(md.contains("a***@example.com"));
+        assert!(!md.contains("13812345678"));
+        assert!(!md.contains("alice@example.com"));
+
+        let (txt, count_txt) = format_export_data(&data, "txt").unwrap();
+        assert_eq!(count_txt, 1);
+        assert!(txt.contains("138****5678"));
+        assert!(txt.contains("a***@example.com"));
+        assert!(!txt.contains("13812345678"));
+    }
+
+    #[test]
+    fn export_preserves_content_when_redact_disabled() {
+        let mut data = sample_export_payload();
+        apply_redact(&mut data, false);
+
+        let (md, _) = format_export_data(&data, "markdown").unwrap();
+        assert!(md.contains("13812345678"));
+        assert!(md.contains("alice@example.com"));
+
+        let (txt, _) = format_export_data(&data, "txt").unwrap();
+        assert!(txt.contains("13812345678"));
+        assert!(txt.contains("alice@example.com"));
+    }
 }
